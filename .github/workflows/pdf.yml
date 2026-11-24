@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   generate-report:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 90
 
     steps:
@@ -45,7 +45,8 @@ jobs:
         run: pip install playwright==1.51.0 pypdf==4.3.1 requests==2.32.3 flask
 
       - name: Install Playwright Chromium browser
-        run: playwright install chromium --with-deps
+        run: |
+          playwright install --with-deps chromium || playwright install chromium
 
       - name: "Run scraper (single PDF: zh→pt→en by date)"
         env:
