@@ -7,6 +7,7 @@ import subprocess
 import threading
 import time
 import sys
+import unicodedata
 import webbrowser
 from collections import defaultdict
 from datetime import date, datetime
@@ -37,23 +38,25 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger(__name__)
 log.addHandler(WebLogHandler())
 
-BASE_URL = "https://www.smg.gov.mo"
-CMS_BASE = "https://cms.smg.gov.mo"
+BASE_URL = "https://www.dsmg.gov.mo"
+API_URL = f"{BASE_URL}/api/cms/posts"
 LANG_ORDER = ["zh", "pt", "en"]
-LANG_CMS = {"zh": "zh_TW", "en": "en", "pt": "pt"}
-NEWS_CODES = ["news", "normal", "important", "weather", "promote", "Holiday_weather", "seasonal", "question"]
-SITECONTENT_CODES = ["chat-info"]
+LANG_PATH = {"zh": "zh-hant", "pt": "pt", "en": "en"}
+API_LANGUAGE = {"zh": "zh-MO", "pt": "pt-PT", "en": "en-US"}
+# 本局消息分類（slug: 名稱）
+CATEGORIES = {"bureau": "最新消息", "climate": "氣候資訊", "express": "特別推送", "event-promotion": "活動推廣", "chatInfo": "天氣「Fun」識"}
+API_PAGE_SIZE = 100
 NAV_TIMEOUT = 60_000
 RENDER_WAIT = 2_500
 PDF_SIZE_LIMIT = 5 * 1024 * 1024
 _COMPRESS_ATTEMPTS = [("ebook", 150), ("screen", 96), ("screen", 72)]
+GS_TIMEOUT = 20 * 60  # 單次 Ghostscript 上限（秒）；合併檔可達數百 MB
 LOCALES = {"zh": "zh-TW", "pt": "pt-PT", "en": "en-US"}
 ACCEPT_LANGUAGE = {"zh": "zh-TW,zh;q=0.9", "pt": "pt-PT,pt;q=0.9", "en": "en-US,en;q=0.9"}
-CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 PASS1_ATTEMPTS = 3  # 第一輪：CMS 確認存在的語言版本最多嘗試次數
 PASS2_ATTEMPTS = 4  # 第二輪補抓：延長等待後的嘗試次數
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "Mozilla/5.0 (compatible; SMG-Monthly-Scraper/2.2)", "Accept": "application/json"})
+SESSION.headers.update({"User-Agent": "Mozilla/5.0 (compatible; SMG-Monthly-Scraper/3.0)", "Accept": "application/json", "x-platform": "web"})
 scraper_running_status: bool = False
 scraper_execution_result: dict = {"success": False, "filename": "", "message": "Idle", "files": []}
 
@@ -76,152 +79,115 @@ def parse_startdate(raw: str) -> Optional[datetime]:
             continue
     return None
 
-def fetch_cms_json(url: str, retries: int = 3) -> list[dict]:
-    """取得 CMS 列表；暫時性失敗會重試，避免整個語言的列表因一次逾時而消失。"""
+def fetch_cms_page(lang: str, category: str, page_no: int, retries: int = 4) -> dict:
+    """取得一頁 CMS 列表。重試後仍失敗就拋出錯誤，避免整個分類靜靜地從月報消失。"""
+    params = {"postType": "news", "page": page_no, "pageSize": API_PAGE_SIZE, "categories": category, "includeRelated": "true"}
+    last_error: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
-            r = SESSION.get(url, timeout=30)
+            r = SESSION.get(API_URL, params=params, headers={"api-language": API_LANGUAGE[lang]}, timeout=60)
             r.raise_for_status()
-            data = r.json()
-            if isinstance(data, list):
-                return data
+            data = r.json().get("data")
             if isinstance(data, dict) and isinstance(data.get("data"), list):
-                return data["data"]
-            return []
+                return data
+            raise ValueError("回應格式不符")
         except Exception as e:
-            log.warning(f"  CMS fetch failed ({attempt}/{retries}) {url}: {e}")
+            last_error = e
+            log.warning(f"  CMS fetch failed ({attempt}/{retries}) {lang}/{category} p{page_no}: {e}")
             if attempt < retries:
-                time.sleep(2 * attempt)
-    return []
+                time.sleep(3 * attempt)
+    raise RuntimeError(f"無法讀取 CMS 列表 {lang}/{category} 第 {page_no} 頁：{last_error}")
 
 
-def _real_translation(row: dict, cms_lang: str) -> tuple[str, str]:
-    """
-    只讀取 translations 內「真正存在」的翻譯。
-    不再回退到 row["name"]（那通常是中文），否則會把沒有葡文/英文的文章誤當成有該語言版本。
-    """
-    tr = row.get("translations")
-    block = tr.get(cms_lang) if isinstance(tr, dict) else None
-    if not isinstance(block, dict):
-        return "", ""
-    title = (block.get("title") or "").strip()
-    content = (block.get("content") or "").strip()
-    if not content and title.startswith("article-"):
-        return "", ""
-    return title, content
-
-
-def _fetch_all_rows() -> tuple[dict, dict]:
-    """
-    抓取三種語言的全部列表（此階段不篩月份），並以「文章本身」歸戶：
-      - 新聞：以 news-detail:{id} 歸戶，不再受 news / important / weather… 分類代碼影響
-      - 站內內容：以 {code}:{id} 歸戶（例如 chat-info:{id}）
-    回傳 (rows_by_article[gkey][lang] = row, meta[gkey] = {aid, url_seg})
-    """
-    rows_by_article: dict[str, dict[str, dict]] = defaultdict(dict)
-    meta: dict[str, dict] = {}
-    for fe_lang in LANG_ORDER:
-        cms_lang = LANG_CMS[fe_lang]
-        log.info(f"\nFetching CMS lists for {fe_lang} ({cms_lang})")
-        sources = [
-            (f"{CMS_BASE}/{cms_lang}/api/news/{code}", "news-detail", "news-detail", f"news/{code}")
-            for code in NEWS_CODES
-        ] + [
-            (f"{CMS_BASE}/{cms_lang}/api/sitecontent/{code}", code, code, f"sitecontent/{code}")
-            for code in SITECONTENT_CODES
-        ]
-        for api_url, ident, url_seg, label in sources:
-            rows = fetch_cms_json(api_url)
-            kept = 0
-            for row in rows:
-                try:
-                    aid = int(row.get("id"))
-                except (TypeError, ValueError):
-                    continue
-                gkey = f"{ident}:{aid}"
-                meta.setdefault(gkey, {"aid": aid, "url_seg": url_seg})
-                cur = rows_by_article[gkey].get(fe_lang)
-                # 同一篇出現在多個分類時，優先保留「帶有真實翻譯」的那一筆
-                if cur is None or (not any(_real_translation(cur, cms_lang)) and any(_real_translation(row, cms_lang))):
-                    rows_by_article[gkey][fe_lang] = row
-                kept += 1
-            if not rows:
-                log.warning(f"  {label}: 0 rows (可能是 API 失敗或此分類沒有資料)")
-            else:
-                log.info(f"  {label}: {kept} rows")
-    return rows_by_article, meta
+def fetch_category_rows(lang: str, category: str) -> list[dict]:
+    rows: list[dict] = []
+    page_no = total_pages = 1
+    while page_no <= total_pages:
+        data = fetch_cms_page(lang, category, page_no)
+        rows.extend(data["data"])
+        total_pages = int(data.get("totalPages") or 1)
+        page_no += 1
+    return rows
 
 
 def collect_month_articles(year: int, month: int) -> list[dict]:
     """
     依「文章」為單位收集選定月份的所有語言版本（zh / pt / en 一律各產生一筆）：
-      - 月份以 zh → pt → en 第一個有效的 startdate 為準，同一篇文章不會因各語言日期不同而被拆開或漏掉
-      - 各語言的標題/內容會從「任何一個語言列表」的 translations 中取，不受單一列表缺漏影響
-      - required=True 表示 CMS 確認有此語言；False 表示 CMS 查無，僅對官網頁面做一次探測
+      - CMS 按語言分別回傳列表；同一篇文章以 id 歸戶，跨分類只計一次
+      - 月份以 zh → pt → en 第一個有效的上線日期 (onlineAt) 為準
+      - required=True 表示 CMS 有此語言版本；False 表示官網沒有，不擷取
     """
-    rows_by_article, meta = _fetch_all_rows()
-    grouped: list[tuple[datetime, str, list[dict]]] = []
+    by_article: dict[str, dict[str, dict]] = defaultdict(dict)
+    category_of: dict[str, str] = {}
+    for lang in LANG_ORDER:
+        log.info(f"\nFetching CMS lists for {lang} ({API_LANGUAGE[lang]})")
+        for category, label in CATEGORIES.items():
+            rows = fetch_category_rows(lang, category)
+            log.info(f"  {label}: {len(rows)} rows")
+            for row in rows:
+                aid = str(row.get("id") or "").strip()
+                if aid:
+                    by_article[aid].setdefault(lang, row)
+                    category_of.setdefault(aid, category)
 
-    for gkey, by_lang in rows_by_article.items():
+    grouped: list[tuple[datetime, str, list[dict]]] = []
+    for aid, by_lang in by_article.items():
         canon: Optional[datetime] = None
-        for fe_lang in LANG_ORDER:
-            row = by_lang.get(fe_lang)
+        for lang in LANG_ORDER:
+            row = by_lang.get(lang)
             if row:
-                canon = parse_startdate(str(row.get("startdate") or ""))
+                canon = parse_startdate(str(row.get("onlineAt") or ""))
                 if canon:
                     break
         if not canon or canon.year != year or canon.month != month:
             continue
-
-        aid, seg = meta[gkey]["aid"], meta[gkey]["url_seg"]
-        fallback_name = next((str(r.get("name")).strip() for r in by_lang.values() if r.get("name")), "") or f"article-{aid}"
-
+        gkey = f"{category_of[aid]}:{aid}"
+        fallback = next((str(r.get("postTitle")).strip() for r in by_lang.values() if r.get("postTitle")), "") or aid
         versions: list[dict] = []
-        for fe_lang in LANG_ORDER:
-            title = content = ""
-            for src in [fe_lang] + [l for l in LANG_ORDER if l != fe_lang]:
-                row = by_lang.get(src)
-                if row:
-                    title, content = _real_translation(row, LANG_CMS[fe_lang])
-                    if title or content:
-                        break
+        for lang in LANG_ORDER:
+            row = by_lang.get(lang)
+            title = str((row or {}).get("postTitle") or "").strip()
             versions.append({
-                "id": aid, "gkey": gkey, "lang": fe_lang,
+                "id": aid, "gkey": gkey, "lang": lang,
                 "date_str": canon.strftime("%Y-%m-%d"), "datetime": canon,
-                "title": title or fallback_name, "content": content,
-                "url": f"{BASE_URL}/{fe_lang}/{seg}/{aid}", "seg": seg, "source": gkey,
-                "required": bool(title or content),
+                "title": title or fallback, "expected_title": title,
+                "url": f"{BASE_URL}/{LANG_PATH[lang]}/detail?id={aid}&type=news",
+                "required": row is not None,
             })
         grouped.append((canon, gkey, versions))
 
     grouped.sort(key=lambda g: (g[0], g[1]))
     flat = [v for _, _, versions in grouped for v in versions]
     log.info(f"\nUnique articles: {len(grouped)}")
-    for fe_lang in LANG_ORDER:
-        have = sum(1 for v in flat if v["lang"] == fe_lang and v["required"])
-        log.info(f"  CMS 確認有 {fe_lang.upper()} 版本：{have}/{len(grouped)}")
-    log.info(f"Total language variants to render: {len(flat)}")
+    for lang in LANG_ORDER:
+        have = sum(1 for v in flat if v["lang"] == lang and v["required"])
+        log.info(f"  CMS 確認有 {lang.upper()} 版本：{have}/{len(grouped)}")
     return flat
 
 
 # ------------------------------------------------------------------
 # 頁面擷取與驗證
 # ------------------------------------------------------------------
-_H1_READY_JS = "() => { const h = document.querySelector('h1'); return !!(h && h.textContent && h.textContent.trim().length > 1); }"
+# 文章頁第一個 h1 是網站名稱（sr-only），文章標題是另一個 h1
+_READY_JS = """() => {
+  const h = document.querySelector('h1:not(.sr-only)');
+  if (!h) return false;
+  return h.textContent.trim() === '404' || !!document.querySelector('.ck-content');
+}"""
 
 _SNAPSHOT_JS = """() => {
-  const body = document.body ? (document.body.innerText || '') : '';
-  const h1 = document.querySelector('h1');
-  const main = document.querySelector('main, article, .news-detail, .detail-content, .content-box');
-  const mainText = main ? (main.innerText || '') : body;
+  const h1 = document.querySelector('h1:not(.sr-only)');
+  const main = document.querySelector('.ck-content');
   return {
     url: location.href,
     h1: h1 ? (h1.textContent || '').trim() : '',
-    bodyLen: body.trim().length,
-    mainLen: mainText.trim().length,
-    mainText: mainText.slice(0, 4000)
+    hasContent: !!main,
+    textLen: main ? (main.innerText || '').trim().length : 0,
+    mediaCount: main ? main.querySelectorAll('img, video, iframe, table').length : 0
   };
 }"""
+
+_IMAGES_READY_JS = "() => Array.from(document.querySelectorAll('.ck-content img')).every(i => i.complete && i.naturalWidth > 0)"
 
 _SCROLL_JS = """async () => {
   await new Promise((resolve) => {
@@ -234,37 +200,25 @@ _SCROLL_JS = """async () => {
   });
 }"""
 
-_ERROR_KEYWORDS = ("404", "Page Not Found", "找不到頁面", "Página não encontrada", "Not Found")
+def _normalize_title(text: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
 
 
-def _cjk_ratio(text: str) -> float:
-    chars = [c for c in text if not c.isspace()]
-    if not chars:
-        return 0.0
-    return sum(1 for c in chars if CJK_RE.match(c)) / len(chars)
-
-
-def validate_snapshot(snap: dict, lang: str, seg: str) -> tuple[bool, str]:
-    """判斷頁面是否真的是「目標語言」的文章內容，而不是空白頁 / 404 / 被導向別的語言或列表頁。"""
+def validate_snapshot(snap: dict, item: dict) -> tuple[bool, str]:
+    """判斷頁面是否真的是目標文章的目標語言版本，而不是 404 / 空白頁 / 其他語言。"""
     url_now = snap.get("url", "")
-    if f"/{lang}/" not in url_now or f"/{seg}/" not in url_now:
+    if f"/{LANG_PATH[item['lang']]}/detail" not in url_now or item["id"] not in url_now:
         return False, f"網址不符（目前在 {url_now}）"
-
     h1 = snap.get("h1", "")
-    main_len = snap.get("mainLen", 0)
-    body_len = snap.get("bodyLen", 0)
-    text = f"{h1} {snap.get('mainText', '')}"
-
-    if not h1 and main_len < 80:
+    if h1 == "404":
+        return False, "頁面為 404"
+    if not h1 or not snap.get("hasContent"):
         return False, "正文尚未載入"
-    if body_len < 300 and any(k in text for k in _ERROR_KEYWORDS):
-        return False, "頁面為 404 / 無內容"
-
-    ratio = _cjk_ratio(text)
-    if lang == "zh" and ratio < 0.15:
-        return False, f"內容不是中文（中日韓字元占比 {ratio:.0%}），疑似語系回退"
-    if lang in ("pt", "en") and ratio > 0.35:
-        return False, f"內容是中文（占比 {ratio:.0%}），疑似語系回退"
+    expected = item.get("expected_title", "")
+    if expected and _normalize_title(h1) != _normalize_title(expected):
+        return False, f"標題不符（頁面顯示：{h1[:40]}）"
+    if not snap.get("textLen") and not snap.get("mediaCount"):
+        return False, "正文是空白的"
     return True, ""
 
 
@@ -285,19 +239,21 @@ def verify_pdf_file(path: Path) -> tuple[bool, str]:
 
 
 def _prepare_live_page_for_pdf(page: Page) -> None:
+    # 內文的可捲動容器（例如寬表格外框）列印時不會分頁，超出的部分會被裁掉，故一律改為 overflow: visible
+    # 外層 flex 版面在分頁時高度計算不準，頁尾會蓋住文末圖片，故列印時改為一般區塊排版
     try:
         page.emulate_media(media="screen")
     except Exception:
         pass
     try:
-        page.add_style_tag(content="html, body { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } .mega-menu, .dropdown-menu { display: none !important; } #menu-button { display: none !important; }")
+        page.add_style_tag(content="html, body { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } [data-layout-header] { position: static !important; } [data-layout-header] .fixed, [data-layout-header] button { display: none !important; } .ck-content, .ck-content *:not(img) { overflow: visible !important; } html, body { height: auto !important; } body, body > div.flex { display: block !important; } body .container { min-height: 0 !important; }")
     except Exception:
         pass
 
 
 def _wait_for_article(page: Page, extra_ms: int) -> None:
     try:
-        page.wait_for_function(_H1_READY_JS, timeout=20_000 + extra_ms)
+        page.wait_for_function(_READY_JS, timeout=20_000 + extra_ms)
     except Exception:
         page.wait_for_timeout(2_000)
     try:
@@ -319,7 +275,7 @@ def render_language_pdf(browser: Browser, item: dict, tmp_dir: Path, attempts: i
     擷取後再驗證 PDF 非空白，失敗會自動延長等待並重試。
     回傳 (PDF 路徑或 None, 最後一次失敗原因)。
     """
-    lang, url, seg = item["lang"], item["url"], item["seg"]
+    lang, url = item["lang"], item["url"]
     dest = dest_pdf_path(tmp_dir, item)
     last_reason = ""
     for attempt in range(1, attempts + 1):
@@ -334,12 +290,7 @@ def render_language_pdf(browser: Browser, item: dict, tmp_dir: Path, attempts: i
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
             _wait_for_article(page, extra)
-            ok, reason = validate_snapshot(page.evaluate(_SNAPSHOT_JS), lang, seg)
-            if not ok and f"/{lang}/" not in page.url:
-                # 被網站導向其他語言：重新進入目標網址一次
-                page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
-                _wait_for_article(page, extra)
-                ok, reason = validate_snapshot(page.evaluate(_SNAPSHOT_JS), lang, seg)
+            ok, reason = validate_snapshot(page.evaluate(_SNAPSHOT_JS), item)
             if not ok:
                 last_reason = reason
                 log.warning(f"  [{lang.upper()}] 第 {attempt}/{attempts} 次驗證未通過：{reason}")
@@ -347,9 +298,10 @@ def render_language_pdf(browser: Browser, item: dict, tmp_dir: Path, attempts: i
 
             try:
                 page.evaluate(_SCROLL_JS)  # 觸發懶載入圖片
+                page.wait_for_function(_IMAGES_READY_JS, timeout=20_000)
                 page.wait_for_timeout(800)
             except Exception:
-                pass
+                log.warning(f"  [{lang.upper()}] 部分圖片可能未載入完成")
             _prepare_live_page_for_pdf(page)
             page.pdf(path=str(dest), format="A4", print_background=True,
                      margin={"top": "0mm", "bottom": "8mm", "left": "0mm", "right": "0mm"})
@@ -367,29 +319,67 @@ def render_language_pdf(browser: Browser, item: dict, tmp_dir: Path, attempts: i
     return None, last_reason
 
 
+def _pdf_page_count(path: Path) -> int:
+    """回傳完整 PDF 的頁數；檔案不存在、被截斷或無法讀取時回傳 0。"""
+    try:
+        with path.open("rb") as fh:
+            if fh.read(5) != b"%PDF-":
+                return 0
+            fh.seek(max(0, path.stat().st_size - 2048))
+            if b"%%EOF" not in fh.read():
+                return 0
+        return len(PdfReader(str(path)).pages)
+    except Exception:
+        return 0
+
+
 def compress_pdf(input_path: Path, output_path: Path) -> bool:
+    """
+    壓縮 PDF 至 PDF_SIZE_LIMIT 以下。Ghostscript 一律寫入暫存檔，只有「正常結束、
+    可開啟、頁數與原檔相同」才採用；否則保留原檔，確保輸出一定打得開。
+    回傳 True = 輸出已達大小上限。
+    """
     input_size = input_path.stat().st_size
     if input_size <= PDF_SIZE_LIMIT:
         shutil.copy2(input_path, output_path)
         return True
+    pages = _pdf_page_count(input_path)
+    candidate = output_path.with_name(output_path.stem + "_gs_tmp.pdf")
+    best = output_path.with_name(output_path.stem + "_gs_best.pdf")
+    best.unlink(missing_ok=True)
+    best_size = input_size
     for gs_setting, img_dpi in _COMPRESS_ATTEMPTS:
-        cmd = ["gs", "-dBATCH", "-dNOPAUSE", "-dQUIET", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.5", f"-dPDFSETTINGS=/{gs_setting}", "-dDownsampleColorImages=true", "-dDownsampleGrayImages=true", "-dDownsampleMonoImages=true", f"-dColorImageResolution={img_dpi}", f"-dGrayImageResolution={img_dpi}", f"-dMonoImageResolution={min(img_dpi * 2, 300)}", "-dCompressFonts=true", "-dEmbedAllFonts=true", f"-sOutputFile={output_path}", str(input_path)]
+        candidate.unlink(missing_ok=True)
+        cmd = ["gs", "-dBATCH", "-dNOPAUSE", "-dQUIET", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.5", f"-dPDFSETTINGS=/{gs_setting}", "-dDownsampleColorImages=true", "-dDownsampleGrayImages=true", "-dDownsampleMonoImages=true", f"-dColorImageResolution={img_dpi}", f"-dGrayImageResolution={img_dpi}", f"-dMonoImageResolution={min(img_dpi * 2, 300)}", "-dCompressFonts=true", "-dEmbedAllFonts=true", f"-sOutputFile={candidate}", str(input_path)]
+        log.info(f"  壓縮中：{gs_setting} / {img_dpi} dpi（原檔 {input_size / 1_048_576:.1f} MB）")
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            if result.returncode != 0:
-                continue
+            result = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=GS_TIMEOUT)
         except FileNotFoundError:
-            shutil.copy2(input_path, output_path)
-            return False
+            log.warning("  找不到 Ghostscript，略過壓縮")
+            break
         except subprocess.TimeoutExpired:
+            log.warning(f"  Ghostscript 超過 {GS_TIMEOUT} 秒，停止壓縮")
+            break  # 其他設定處理的是同一份大檔，不再重複等待
+        if result.returncode != 0:
+            log.warning(f"  Ghostscript 失敗（代碼 {result.returncode}）：{result.stderr[-300:]}")
             continue
-        out_size = output_path.stat().st_size if output_path.exists() else 0
-        if out_size <= PDF_SIZE_LIMIT:
-            return True
-    if output_path.exists() and output_path.stat().st_size > 0:
-        return False
-    shutil.copy2(input_path, output_path)
-    return False
+        got = _pdf_page_count(candidate)
+        if got != pages:
+            log.warning(f"  壓縮結果無效（頁數 {got}/{pages}），捨棄")
+            continue
+        size = candidate.stat().st_size
+        if size < best_size:
+            candidate.replace(best)
+            best_size = size
+        if best_size <= PDF_SIZE_LIMIT:
+            break
+    candidate.unlink(missing_ok=True)
+    if best.exists():
+        best.replace(output_path)
+    else:
+        log.warning("  沒有可用的壓縮結果，改用未壓縮的合併檔")
+        shutil.copy2(input_path, output_path)
+    return output_path.stat().st_size <= PDF_SIZE_LIMIT
 
 def build_completeness_report(items: list[dict], results: dict, failures: dict, year: int, month: int) -> tuple[str, int, int]:
     """產生完整性報告文字；回傳 (報告內容, 三語齊全篇數, 擷取失敗版本數)。"""
@@ -416,7 +406,7 @@ def build_completeness_report(items: list[dict], results: dict, failures: dict, 
             complete += 1
         failed_versions += sum(1 for s in sts.values() if s == "缺(擷取失敗)")
         first = vs[LANG_ORDER[0]]
-        detail.append(f"{first['date_str']} | {gkey:<22} | " + " | ".join(f"{l.upper()}:{sts[l]}" for l in LANG_ORDER))
+        detail.append(f"{first['date_str']} | {gkey:<52} | " + " | ".join(f"{l.upper()}:{sts[l]}" for l in LANG_ORDER))
         for l in LANG_ORDER:
             if sts[l] == "缺(擷取失敗)":
                 detail.append(f"    └ {l.upper()} 原因：{failures.get((gkey, l), '未知')}  ({vs[l]['url']})")
@@ -448,16 +438,14 @@ def execute_scraping_worker(year: Optional[int], month: Optional[int]):
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
             try:
-                # 第一輪：CMS 確認有的語言最多重試 3 次；CMS 查無的語言只探測 1 次
-                for item in items:
+                # 第一輪：只擷取 CMS 確認有的語言版本
+                available = [it for it in items if it["required"]]
+                for n, item in enumerate(available, 1):
                     key = (item["gkey"], item["lang"])
-                    log.info(f"\n({item['seq']}/{len(items)}) [{item['date_str']}] [{item['lang'].upper()}] {item['title'][:50]}")
-                    attempts = PASS1_ATTEMPTS if item["required"] else 1
-                    path, reason = render_language_pdf(browser, item, tmp_dir, attempts)
+                    log.info(f"\n({n}/{len(available)}) [{item['date_str']}] [{item['lang'].upper()}] {item['title'][:50]}")
+                    path, reason = render_language_pdf(browser, item, tmp_dir, PASS1_ATTEMPTS)
                     if path:
                         results[key] = path
-                        if not item["required"]:
-                            log.info("  CMS 未列出此語言，但官網頁面存在，已補入。")
                     else:
                         failures[key] = reason
 
@@ -497,17 +485,24 @@ def execute_scraping_worker(year: Optional[int], month: Optional[int]):
             writer.write(fh)
         final_filename = f"SMG_Monthly_Report_{year}_{month:02d}.pdf"
         output = current_dir / final_filename
-        compress_pdf(raw_output, output)
-        log.info(f"\nDone: {output.name}  ({output.stat().st_size / 1_048_576:.2f} MB)")
+        within_limit = compress_pdf(raw_output, output)
+        if _pdf_page_count(output) != len(writer.pages):
+            raise RuntimeError(f"最終 PDF 無效或頁數不符：{output.name}")
+        size_mb = output.stat().st_size / 1_048_576
+        log.info(f"\nDone: {output.name}  ({size_mb:.2f} MB, {len(writer.pages)} 頁)")
         raw_output.unlink(missing_ok=True)
 
         report_text, complete, failed_versions = build_completeness_report(items, results, failures, year, month)
+        size_note = f"PDF：{len(writer.pages)} 頁，{size_mb:.2f} MB"
+        if not within_limit:
+            size_note += f"（超過 {PDF_SIZE_LIMIT / 1_048_576:.0f} MB 目標）"
+        report_text += "-" * 60 + "\n" + size_note + "\n"
         report_name = f"SMG_Completeness_Report_{year}_{month:02d}.txt"
         (current_dir / report_name).write_text(report_text, encoding="utf-8")
         log.info("\n" + report_text)
 
         total_articles = len({it["gkey"] for it in items})
-        message = f"Report generated: {final_filename}（{total_articles} 篇文章，三語齊全 {complete} 篇）"
+        message = f"Report generated: {final_filename}（{total_articles} 篇文章，三語齊全 {complete} 篇）；{size_note}"
         if failed_versions:
             message += f"；仍有 {failed_versions} 個版本擷取失敗，請查看 {report_name}"
         scraper_execution_result = {"success": True, "filename": final_filename, "files": [final_filename, report_name], "message": message}
