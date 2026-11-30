@@ -1,0 +1,24 @@
+name: Probe new site (temporary)
+on:
+  push:
+    branches: [claude/probe-dsmg]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: claude/new-site
+      - uses: actions/checkout@v4
+        with:
+          path: probe-src
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: sudo apt-get update -q && sudo apt-get install -y -q ghostscript poppler-utils
+      - run: pip install playwright==1.51.0 pypdf==4.3.1 requests==2.32.3 flask pillow
+      - run: playwright install --with-deps chromium
+      - run: mkdir -p thumbs && python probe-src/probe/check.py
