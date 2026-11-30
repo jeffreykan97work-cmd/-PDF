@@ -47,6 +47,7 @@ NAV_TIMEOUT = 60_000
 RENDER_WAIT = 2_500
 PDF_SIZE_LIMIT = 5 * 1024 * 1024
 _COMPRESS_ATTEMPTS = [("ebook", 150), ("screen", 96), ("screen", 72)]
+GS_TIMEOUT = 20 * 60  # 單次 Ghostscript 上限（秒）；合併檔可達數百 MB
 LOCALES = {"zh": "zh-TW", "pt": "pt-PT", "en": "en-US"}
 ACCEPT_LANGUAGE = {"zh": "zh-TW,zh;q=0.9", "pt": "pt-PT,pt;q=0.9", "en": "en-US,en;q=0.9"}
 CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
@@ -367,29 +368,67 @@ def render_language_pdf(browser: Browser, item: dict, tmp_dir: Path, attempts: i
     return None, last_reason
 
 
+def _pdf_page_count(path: Path) -> int:
+    """回傳完整 PDF 的頁數；檔案不存在、被截斷或無法讀取時回傳 0。"""
+    try:
+        with path.open("rb") as fh:
+            if fh.read(5) != b"%PDF-":
+                return 0
+            fh.seek(max(0, path.stat().st_size - 2048))
+            if b"%%EOF" not in fh.read():
+                return 0
+        return len(PdfReader(str(path)).pages)
+    except Exception:
+        return 0
+
+
 def compress_pdf(input_path: Path, output_path: Path) -> bool:
+    """
+    壓縮 PDF 至 PDF_SIZE_LIMIT 以下。Ghostscript 一律寫入暫存檔，只有「正常結束、
+    可開啟、頁數與原檔相同」才採用；否則保留原檔，確保輸出一定打得開。
+    回傳 True = 輸出已達大小上限。
+    """
     input_size = input_path.stat().st_size
     if input_size <= PDF_SIZE_LIMIT:
         shutil.copy2(input_path, output_path)
         return True
+    pages = _pdf_page_count(input_path)
+    candidate = output_path.with_name(output_path.stem + "_gs_tmp.pdf")
+    best = output_path.with_name(output_path.stem + "_gs_best.pdf")
+    best.unlink(missing_ok=True)
+    best_size = input_size
     for gs_setting, img_dpi in _COMPRESS_ATTEMPTS:
-        cmd = ["gs", "-dBATCH", "-dNOPAUSE", "-dQUIET", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.5", f"-dPDFSETTINGS=/{gs_setting}", "-dDownsampleColorImages=true", "-dDownsampleGrayImages=true", "-dDownsampleMonoImages=true", f"-dColorImageResolution={img_dpi}", f"-dGrayImageResolution={img_dpi}", f"-dMonoImageResolution={min(img_dpi * 2, 300)}", "-dCompressFonts=true", "-dEmbedAllFonts=true", f"-sOutputFile={output_path}", str(input_path)]
+        candidate.unlink(missing_ok=True)
+        cmd = ["gs", "-dBATCH", "-dNOPAUSE", "-dQUIET", "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.5", f"-dPDFSETTINGS=/{gs_setting}", "-dDownsampleColorImages=true", "-dDownsampleGrayImages=true", "-dDownsampleMonoImages=true", f"-dColorImageResolution={img_dpi}", f"-dGrayImageResolution={img_dpi}", f"-dMonoImageResolution={min(img_dpi * 2, 300)}", "-dCompressFonts=true", "-dEmbedAllFonts=true", f"-sOutputFile={candidate}", str(input_path)]
+        log.info(f"  壓縮中：{gs_setting} / {img_dpi} dpi（原檔 {input_size / 1_048_576:.1f} MB）")
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            if result.returncode != 0:
-                continue
+            result = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=GS_TIMEOUT)
         except FileNotFoundError:
-            shutil.copy2(input_path, output_path)
-            return False
+            log.warning("  找不到 Ghostscript，略過壓縮")
+            break
         except subprocess.TimeoutExpired:
+            log.warning(f"  Ghostscript 超過 {GS_TIMEOUT} 秒，停止壓縮")
+            break  # 其他設定處理的是同一份大檔，不再重複等待
+        if result.returncode != 0:
+            log.warning(f"  Ghostscript 失敗（代碼 {result.returncode}）：{result.stderr[-300:]}")
             continue
-        out_size = output_path.stat().st_size if output_path.exists() else 0
-        if out_size <= PDF_SIZE_LIMIT:
-            return True
-    if output_path.exists() and output_path.stat().st_size > 0:
-        return False
-    shutil.copy2(input_path, output_path)
-    return False
+        got = _pdf_page_count(candidate)
+        if got != pages:
+            log.warning(f"  壓縮結果無效（頁數 {got}/{pages}），捨棄")
+            continue
+        size = candidate.stat().st_size
+        if size < best_size:
+            candidate.replace(best)
+            best_size = size
+        if best_size <= PDF_SIZE_LIMIT:
+            break
+    candidate.unlink(missing_ok=True)
+    if best.exists():
+        best.replace(output_path)
+    else:
+        log.warning("  沒有可用的壓縮結果，改用未壓縮的合併檔")
+        shutil.copy2(input_path, output_path)
+    return output_path.stat().st_size <= PDF_SIZE_LIMIT
 
 def build_completeness_report(items: list[dict], results: dict, failures: dict, year: int, month: int) -> tuple[str, int, int]:
     """產生完整性報告文字；回傳 (報告內容, 三語齊全篇數, 擷取失敗版本數)。"""
@@ -497,17 +536,24 @@ def execute_scraping_worker(year: Optional[int], month: Optional[int]):
             writer.write(fh)
         final_filename = f"SMG_Monthly_Report_{year}_{month:02d}.pdf"
         output = current_dir / final_filename
-        compress_pdf(raw_output, output)
-        log.info(f"\nDone: {output.name}  ({output.stat().st_size / 1_048_576:.2f} MB)")
+        within_limit = compress_pdf(raw_output, output)
+        if _pdf_page_count(output) != len(writer.pages):
+            raise RuntimeError(f"最終 PDF 無效或頁數不符：{output.name}")
+        size_mb = output.stat().st_size / 1_048_576
+        log.info(f"\nDone: {output.name}  ({size_mb:.2f} MB, {len(writer.pages)} 頁)")
         raw_output.unlink(missing_ok=True)
 
         report_text, complete, failed_versions = build_completeness_report(items, results, failures, year, month)
+        size_note = f"PDF：{len(writer.pages)} 頁，{size_mb:.2f} MB"
+        if not within_limit:
+            size_note += f"（超過 {PDF_SIZE_LIMIT / 1_048_576:.0f} MB 目標）"
+        report_text += "-" * 60 + "\n" + size_note + "\n"
         report_name = f"SMG_Completeness_Report_{year}_{month:02d}.txt"
         (current_dir / report_name).write_text(report_text, encoding="utf-8")
         log.info("\n" + report_text)
 
         total_articles = len({it["gkey"] for it in items})
-        message = f"Report generated: {final_filename}（{total_articles} 篇文章，三語齊全 {complete} 篇）"
+        message = f"Report generated: {final_filename}（{total_articles} 篇文章，三語齊全 {complete} 篇）；{size_note}"
         if failed_versions:
             message += f"；仍有 {failed_versions} 個版本擷取失敗，請查看 {report_name}"
         scraper_execution_result = {"success": True, "filename": final_filename, "files": [final_filename, report_name], "message": message}
