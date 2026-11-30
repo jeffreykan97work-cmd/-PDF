@@ -240,12 +240,13 @@ def verify_pdf_file(path: Path) -> tuple[bool, str]:
 
 def _prepare_live_page_for_pdf(page: Page) -> None:
     # 內文的可捲動容器（例如寬表格外框）列印時不會分頁，超出的部分會被裁掉，故一律改為 overflow: visible
+    # 外層 flex 版面在分頁時高度計算不準，頁尾會蓋住文末圖片，故列印時改為一般區塊排版
     try:
         page.emulate_media(media="screen")
     except Exception:
         pass
     try:
-        page.add_style_tag(content="html, body { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } [data-layout-header] { position: static !important; } [data-layout-header] .fixed, [data-layout-header] button { display: none !important; } .ck-content, .ck-content *:not(img) { overflow: visible !important; }")
+        page.add_style_tag(content="html, body { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; } [data-layout-header] { position: static !important; } [data-layout-header] .fixed, [data-layout-header] button { display: none !important; } .ck-content, .ck-content *:not(img) { overflow: visible !important; } html, body { height: auto !important; } body, body > div.flex { display: block !important; } body .container { min-height: 0 !important; }")
     except Exception:
         pass
 
