@@ -9,6 +9,20 @@ for lang in app.LANG_ORDER:
     for cat in app.CATEGORIES:
         for r in app.fetch_category_rows(lang, cat):
             content[(r["id"], lang)] = (r.get("metas") or {}).get("content") or ""
+from pathlib import Path
+from pypdf import PdfWriter
+from playwright.sync_api import sync_playwright
+out = Path("smg_tmp_2026_11"); out.mkdir(exist_ok=True); writer = PdfWriter()
+with sync_playwright() as pw:
+    browser = pw.chromium.launch()
+    for seq, it in enumerate(items, 1):
+        it["seq"] = seq
+        if it["required"]:
+            path, reason = app.render_language_pdf(browser, it, out, 3)
+            print("RENDER", seq, it["lang"], bool(path), reason, "start page", len(writer.pages) + 1)
+            writer.append(str(path))
+    browser.close()
+writer.write("SMG_Monthly_Report_check.pdf")
 for seq, it in enumerate(items, 1):
     if not it["required"]: continue
     f = glob.glob(f"smg_tmp_2026_11/{seq:03d}_*.pdf")[0]
