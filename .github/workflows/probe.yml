@@ -7,37 +7,17 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           ref: claude/new-site
+      - uses: actions/checkout@v4
+        with:
+          path: probe-src
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: sudo apt-get update -q && sudo apt-get install -y -q ghostscript poppler-utils
-      - run: pip install playwright==1.51.0 pypdf==4.3.1 requests==2.32.3 flask pillow
+      - run: pip install playwright==1.51.0 pypdf==4.3.1 requests==2.32.3 flask
       - run: playwright install --with-deps chromium
-      - run: python app.py --cli --year 2026 --month 11
-      - name: Check output
-        if: always()
-        run: |
-          cat SMG_Completeness_Report_*.txt
-          ls -l SMG_Monthly_Report_*.pdf smg_tmp_*/
-          F=$(ls SMG_Monthly_Report_*.pdf)
-          pdfinfo "$F"
-          gs -o /dev/null -sDEVICE=nullpage "$F" | tail -5
-          for f in smg_tmp_*/*.pdf; do echo "$(pdfinfo "$f" | awk '/^Pages/{print $2}') pages $(basename "$f")"; done
-          mkdir -p thumbs && pdftoppm -r 40 -jpeg -f 1 -l 12 "$F" thumbs/p
-          python - <<'PY'
-          from PIL import Image
-          import glob, io, base64
-          ims = [Image.open(f) for f in sorted(glob.glob("thumbs/*.jpg"))]
-          w, h = ims[0].size
-          sheet = Image.new("RGB", (w*6+25, h*2+5), (255,0,255))
-          for i, im in enumerate(ims):
-              sheet.paste(im, ((i%6)*(w+5), (i//6)*(h+5)))
-          b = io.BytesIO(); sheet.save(b, "JPEG", quality=70)
-          s = base64.b64encode(b.getvalue()).decode()
-          for i in range(0, len(s), 2000): print("B64:" + s[i:i+2000])
-          PY
+      - run: python probe-src/probe/clip.py
